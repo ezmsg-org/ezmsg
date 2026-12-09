@@ -1845,7 +1845,13 @@ class GraphService:
         self,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         reader, writer = await asyncio.open_connection(*(self.address))
-        server_version = await read_str(reader)
+        try:
+            server_version = await read_str(reader)
+        except BaseException:
+            # Cancelled or failed mid-handshake: nobody else can close this
+            # writer, and an open connection keeps GraphServer.stop() waiting.
+            writer.close()
+            raise
         if server_version != __version__:
             logger.warning(
                 f"Version Mismatch: GraphServer@{server_version} != Client@{__version__}"

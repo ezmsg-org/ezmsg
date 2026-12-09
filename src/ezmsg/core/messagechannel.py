@@ -662,10 +662,20 @@ class Channel:
 
         # queue is only 'None' if this client is a local publisher
         if queue is not None:
+            # Release what the client still holds the way a read would, so a
+            # buffer it was the last to hold is acknowledged to the publisher.
+            # Freeing the leases alone left such a buffer leased at the
+            # publisher whenever another client kept this channel open, and
+            # the publisher stalled once it came round to that buffer again.
             for _ in range(queue.qsize()):
                 pub_id, msg_id = queue.get_nowait()
                 if pub_id != self.pub_id:
                     queue.put_nowait((pub_id, msg_id))
+                elif msg_id >= 0:  # not CHANNEL_FAILED
+                    self._release_backpressure(msg_id, client_id)
+            for msg_id in list(self.cache.keys()):
+                if client_id in self.backpressure.buffers[msg_id % self.num_buffers].leases:
+                    self._release_backpressure(msg_id, client_id)
 
             self.backpressure.free(client_id)
 

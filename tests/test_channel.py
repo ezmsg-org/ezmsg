@@ -158,7 +158,11 @@ def test_channel_put_local_requires_local_backpressure():
 @pytest.mark.asyncio
 async def test_channel_preserves_cached_message_during_shm_reattach(monkeypatch):
     old_slots = [_raw_message(0, {"value": 0}), _raw_message(1, {"value": 1})]
-    new_slots = [_raw_message(4, {"value": 4}), _raw_message(1, {"value": 1}), _raw_message(2, {"value": 2})]
+    new_slots = [
+        _raw_message(4, {"value": 4}),
+        _raw_message(1, {"value": 1}),
+        _raw_message(2, {"value": 2}),
+    ]
 
     channel = Channel(uuid4(), uuid4(), 3, None, None, Channel._SENTINEL)
     channel._graph_task = _resolved_task()
@@ -176,7 +180,9 @@ async def test_channel_preserves_cached_message_during_shm_reattach(monkeypatch)
         assert shm_name == "new"
         return FakeSHM("new", new_slots)
 
-    monkeypatch.setattr("ezmsg.core.messagechannel.GraphService.attach_shm", fake_attach_shm)
+    monkeypatch.setattr(
+        "ezmsg.core.messagechannel.GraphService.attach_shm", fake_attach_shm
+    )
 
     client_id = uuid4()
     queue: asyncio.Queue = asyncio.Queue()
@@ -244,3 +250,33 @@ async def test_teardown_completes_when_peer_stops_reading():
         release_peer.set()
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_unregistering_acknowledges_a_buffer_only_it_still_held():
+    """A client leaving with a notification still queued was the last holder of
+    that buffer once the other client had read it; the buffer must be
+    acknowledged, or the publisher waits on it forever while the channel stays
+    open for the other client."""
+    channel = Channel(uuid4(), uuid4(), 2, None, None, Channel._SENTINEL)
+    channel._proto = DummyWriter()
+    channel._graph_task = _resolved_task()
+
+    staying, leaving = uuid4(), uuid4()
+    channel.register_client(staying, asyncio.Queue())
+    channel.register_client(leaving, asyncio.Queue())
+
+    msg_id = 7
+    channel.cache.put_local({"value": 1}, msg_id)
+    channel._notify_clients(msg_id)
+    channel.clients[staying].get_nowait()
+    with channel.get(msg_id, staying):
+        pass
+    assert channel._proto.buffer == []  # the leaving client still holds it
+
+    channel.unregister_client(leaving)
+
+    assert channel.backpressure.buffers[msg_id % channel.num_buffers].is_empty
+    assert channel._proto.buffer == [Command.RX_ACK.value + uint64_to_bytes(msg_id)]
+    with pytest.raises(CacheMiss):
+        _ = channel.cache[msg_id]
